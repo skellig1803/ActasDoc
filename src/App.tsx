@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ActaData, Maestro } from './types/acta';
+import { ActaData, AudioRecord, Maestro } from './types/acta';
 import {
   getCurrentDraft,
   saveCurrentDraft,
@@ -17,6 +17,9 @@ import {
   saveActaToCentral,
   deleteActaFromCentral,
   saveRosterToCentral,
+  fetchAudiosList,
+  deleteAudioById,
+  retainAudio30Days,
 } from './utils/api';
 import {
   generatePdfFromElement,
@@ -30,9 +33,23 @@ import { SignaturePadModal } from './components/SignaturePadModal';
 import { RosterModal } from './components/RosterModal';
 import { ActaHistoryModal } from './components/ActaHistoryModal';
 import { SyncDriveModal } from './components/SyncDriveModal';
+import { AudioRecorderModal } from './components/AudioRecorderModal';
+import { AudioRetentionModal } from './components/AudioRetentionModal';
+import { AudioLibraryModal } from './components/AudioLibraryModal';
 import { PasswordGate } from './components/PasswordGate';
 import { MeetingTimer } from './components/MeetingTimer';
-import { CheckCircle2, FileText, Calendar, Clock, MapPin, Plus, X, Cloud } from 'lucide-react';
+import {
+  CheckCircle2,
+  FileText,
+  Calendar,
+  Clock,
+  MapPin,
+  Plus,
+  X,
+  Cloud,
+  Mic,
+  FileAudio,
+} from 'lucide-react';
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => checkIsAuthenticated());
@@ -53,6 +70,12 @@ export default function App() {
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  // Audio session states
+  const [audiosList, setAudiosList] = useState<AudioRecord[]>([]);
+  const [isRecorderOpen, setIsRecorderOpen] = useState(false);
+  const [isAudioLibraryOpen, setIsAudioLibraryOpen] = useState(false);
+  const [retentionModalAudio, setRetentionModalAudio] = useState<AudioRecord | null>(null);
+
   // Sync with central server on login / load
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -60,7 +83,10 @@ export default function App() {
     let isMounted = true;
     const syncData = async () => {
       try {
-        const central = await fetchCentralData();
+        const [central, audios] = await Promise.all([
+          fetchCentralData(),
+          fetchAudiosList(),
+        ]);
         if (isMounted) {
           if (central.isServerSynced) {
             setIsServerSynced(true);
@@ -71,6 +97,7 @@ export default function App() {
               setRoster(central.roster);
             }
           }
+          setAudiosList(audios);
         }
       } catch (e) {
         console.warn('Initial server sync:', e);
@@ -103,6 +130,23 @@ export default function App() {
     setActa(updated);
   };
 
+  const getSuggestedNextActaNumero = (): string => {
+    const year = new Date().getFullYear();
+    const candidates = [acta.actaNumero, ...savedActas.map(a => a.actaNumero)].filter(Boolean);
+    let maxPrefix = 0;
+    for (const numStr of candidates) {
+      const match = numStr.match(/^(\d+)/);
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (!isNaN(parsed) && parsed > maxPrefix) {
+          maxPrefix = parsed;
+        }
+      }
+    }
+    const nextNum = (maxPrefix + 1).toString().padStart(2, '0');
+    return `${nextNum}-${year}`;
+  };
+
   const handleSaveActa = async () => {
     // Save to local storage first
     saveSingleActa(acta);
@@ -116,6 +160,66 @@ export default function App() {
     } else {
       showToast(`Acta N° ${acta.actaNumero || 'S/N'} guardada localmente.`);
     }
+
+    // If this acta was generated from a session audio awaiting review, prompt retention decision
+    if (acta.sourceAudioId) {
+      const linkedPending = audiosList.find(
+        a => a.id === acta.sourceAudioId && a.status === 'pending_review'
+      );
+      if (linkedPending) {
+        setRetentionModalAudio(linkedPending);
+      }
+    }
+  };
+
+  const handleActaGeneratedFromAudio = async (newActa: ActaData, audioRecord: AudioRecord) => {
+    // Always store as a brand-new acta without overwriting any existing actas
+    saveSingleActa(newActa);
+    setSavedActas(getSavedActas());
+    setActa(newActa);
+    setAudiosList(prev => [audioRecord, ...prev]);
+    setActiveTab('editor');
+
+    const synced = await saveActaToCentral(newActa);
+    if (synced) {
+      setIsServerSynced(true);
+    }
+
+    showToast(`Nueva Acta N° ${newActa.actaNumero} generada desde el audio. Revísela y guárdela al finalizar.`);
+  };
+
+  const handleDeleteAudioNow = async (audioId: string) => {
+    const updatedAudios = await deleteAudioById(audioId);
+    setAudiosList(updatedAudios);
+
+    if (acta.sourceAudioId === audioId) {
+      const { sourceAudioId: _removed, ...cleanActa } = acta;
+      setActa(cleanActa);
+      saveSingleActa(cleanActa);
+      setSavedActas(getSavedActas());
+      await saveActaToCentral(cleanActa);
+    }
+
+    showToast('Audio eliminado permanentemente. El acta generada se conserva intacta.');
+  };
+
+  const handleKeepAudio30Days = async (audioId: string) => {
+    const updatedRecord = await retainAudio30Days(audioId, acta.id, acta.actaNumero);
+    if (updatedRecord) {
+      setAudiosList(prev => prev.map(a => (a.id === audioId ? updatedRecord : a)));
+    }
+    showToast('Audio conservado por 30 días. Puede escucharlo o eliminarlo desde "Audios".');
+  };
+
+  const handleAudiosChanged = async (updatedAudios: AudioRecord[]) => {
+    setAudiosList(updatedAudios);
+    if (acta.sourceAudioId && !updatedAudios.some(a => a.id === acta.sourceAudioId)) {
+      const { sourceAudioId: _removed, ...cleanActa } = acta;
+      setActa(cleanActa);
+      saveSingleActa(cleanActa);
+      await saveActaToCentral(cleanActa);
+    }
+    setSavedActas(getSavedActas());
   };
 
   // Safe in-app modal flow for New Acta
@@ -359,7 +463,30 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setIsRecorderOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-800 hover:bg-emerald-900 rounded-lg shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title="Grabar la reunión en vivo o subir un audio para generar una nueva acta"
+            >
+              <Mic className="h-3.5 w-3.5 shrink-0" />
+              <span>Grabar / Subir Audio</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsAudioLibraryOpen(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title="Gestionar grabaciones de sesiones conservadas (retención 30 días)"
+            >
+              <FileAudio className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+              <span>Audios</span>
+              <span className="font-mono tabular-nums text-[11px] font-bold text-emerald-900">
+                ({audiosList.length})
+              </span>
+            </button>
+
             <MeetingTimer
               horaInicio={acta.horaInicio}
               onSetHoraFin={timeStr => {
@@ -377,9 +504,14 @@ export default function App() {
           <ActaEditor
             acta={acta}
             roster={roster}
+            linkedAudio={audiosList.find(a => a.id === acta.sourceAudioId) || null}
             onChange={handleActaChange}
             onOpenRosterModal={() => setIsRosterOpen(true)}
             onOpenSignatureModal={handleOpenSignature}
+            onOpenRetentionDecision={() => {
+              const found = audiosList.find(a => a.id === acta.sourceAudioId);
+              if (found) setRetentionModalAudio(found);
+            }}
             onGoToPreview={() => setActiveTab('preview')}
           />
         ) : (
@@ -505,6 +637,31 @@ export default function App() {
         isServerSynced={isServerSynced}
         onImportSuccess={handleImportDriveSuccess}
         onRestoreSuccess={handleRestoreSuccess}
+      />
+
+      <AudioRecorderModal
+        isOpen={isRecorderOpen}
+        onClose={() => setIsRecorderOpen(false)}
+        suggestedActaNumero={getSuggestedNextActaNumero()}
+        defaultLugar={acta.lugar || 'Campus CENEDIS LunaSol - Sala de la Facultad de Maestros'}
+        defaultFacilitador={acta.facilitador || 'Maritza Adriana'}
+        defaultSecretario={acta.secretario || 'José Luis'}
+        onActaGenerated={handleActaGeneratedFromAudio}
+      />
+
+      <AudioRetentionModal
+        isOpen={Boolean(retentionModalAudio)}
+        onClose={() => setRetentionModalAudio(null)}
+        audioRecord={retentionModalAudio}
+        actaNumero={acta.actaNumero || 'S/N'}
+        onDeleteAudioNow={handleDeleteAudioNow}
+        onKeepAudio30Days={handleKeepAudio30Days}
+      />
+
+      <AudioLibraryModal
+        isOpen={isAudioLibraryOpen}
+        onClose={() => setIsAudioLibraryOpen(false)}
+        onAudiosChanged={handleAudiosChanged}
       />
 
       {/* Screen Footer (hidden in print) */}

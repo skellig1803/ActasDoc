@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ActaData,
+  AudioRecord,
   TemaAgenda,
   TareaAccion,
   TipoTema,
@@ -16,31 +17,35 @@ import {
   Sparkles,
   Users,
   CheckCircle2,
-  Clock,
-  Calendar,
   UserX,
   FileCheck2,
   MapPin,
   Building2,
-  UserCheck,
+  Volume2,
+  ShieldCheck,
 } from 'lucide-react';
 import { getPendingTasksFromPriorActas } from '../utils/storage';
+import { getAudioStreamUrl } from '../utils/api';
 
 interface ActaEditorProps {
   acta: ActaData;
   roster: Maestro[];
+  linkedAudio?: AudioRecord | null;
   onChange: (updated: ActaData) => void;
   onOpenRosterModal: () => void;
   onOpenSignatureModal: (type: 'facilitador' | 'secretario') => void;
+  onOpenRetentionDecision?: () => void;
   onGoToPreview: () => void;
 }
 
 export const ActaEditor: React.FC<ActaEditorProps> = ({
   acta,
   roster,
+  linkedAudio,
   onChange,
   onOpenRosterModal,
   onOpenSignatureModal,
+  onOpenRetentionDecision,
   onGoToPreview,
 }) => {
   const [activeSection, setActiveSection] = useState<number>(1);
@@ -167,7 +172,8 @@ export const ActaEditor: React.FC<ActaEditorProps> = ({
 
   const handleRemoveTema = (index: number) => {
     if (acta.temas.length <= 1) {
-      alert('El acta debe contener al menos 1 tema.');
+      setPendingNotice('El acta debe contener al menos 1 tema.');
+      setTimeout(() => setPendingNotice(null), 3500);
       return;
     }
     const updated = acta.temas.filter((_, i) => i !== index).map((t, i) => ({ ...t, numero: i + 1 }));
@@ -195,7 +201,8 @@ export const ActaEditor: React.FC<ActaEditorProps> = ({
   // Convert topic resolution to action task directly
   const handleConvertResolutionToTask = (tema: TemaAgenda) => {
     if (!tema.resolucion.trim()) {
-      alert('Por favor ingrese una Resolución o Acuerdo en el tema primero.');
+      setPendingNotice('Por favor ingrese una Resolución o Acuerdo en el tema primero.');
+      setTimeout(() => setPendingNotice(null), 3500);
       return;
     }
 
@@ -268,6 +275,48 @@ export const ActaEditor: React.FC<ActaEditorProps> = ({
         <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white text-xs px-4 py-2.5 rounded-lg shadow-lg flex items-center gap-2 border border-slate-700 animate-in fade-in slide-in-from-bottom-2">
           <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
           <span>{pendingNotice}</span>
+        </div>
+      )}
+
+      {/* Audio Review & Post-Edit Decision Banner */}
+      {acta.sourceAudioId && (
+        <div className="no-print bg-white rounded-xl border border-emerald-800/20 p-4 shadow-xs space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-emerald-50 text-emerald-800 shrink-0">
+                <Volume2 className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-xs font-bold text-slate-900">
+                  Acta generada desde audio · Modo Revisión y Edición
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Reproduce la grabación mientras ajustas los campos. {acta.temas.length} tema{acta.temas.length === 1 ? '' : 's'} y {acta.tareas.length} tarea{acta.tareas.length === 1 ? '' : 's'} detectados ·{' '}
+                  {linkedAudio?.status === 'retained_30d'
+                    ? `Audio conservado hasta ${new Date(linkedAudio.expiresAt).toLocaleDateString('es-ES')}`
+                    : 'Pendiente de decidir si se conserva o elimina el audio'}
+                </p>
+              </div>
+            </div>
+
+            {onOpenRetentionDecision && (
+              <button
+                type="button"
+                onClick={onOpenRetentionDecision}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-800 hover:bg-emerald-900 rounded-lg transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Finalizar Edición y Elegir sobre el Audio
+              </button>
+            )}
+          </div>
+
+          <audio
+            controls
+            preload="metadata"
+            src={getAudioStreamUrl(acta.sourceAudioId)}
+            className="w-full h-9"
+          />
         </div>
       )}
 

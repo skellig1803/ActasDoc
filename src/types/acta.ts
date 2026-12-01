@@ -2,6 +2,22 @@ export type TipoTema = 'informe' | 'exploracion' | 'decision';
 
 export type EstadoTarea = 'pendiente' | 'en_progreso' | 'cumplida';
 
+export type AudioStatus = 'pending_review' | 'retained_30d';
+
+export interface AudioRecord {
+  id: string;
+  actaId: string;
+  actaNumero: string;
+  fileName: string;
+  originalName: string;
+  mimeType: string;
+  durationSeconds: number;
+  sizeBytes: number;
+  createdAt: string;
+  expiresAt: string;
+  status: AudioStatus;
+}
+
 export interface TemaAgenda {
   id: string;
   numero: number;
@@ -67,6 +83,8 @@ export interface ActaData {
     secretarioNombre: string;
     secretarioFirmaUrl?: string;
   };
+
+  sourceAudioId?: string;
 
   creadoEn: string;
   actualizadoEn: string;

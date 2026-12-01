@@ -1,4 +1,4 @@
-import { ActaData, Maestro } from '../types/acta';
+import { ActaData, AudioRecord, Maestro, TipoTema, EstadoTarea } from '../types/acta';
 import { DEFAULT_ROSTER, INITIAL_SAMPLE_ACTA } from './storage';
 
 const AUTH_KEY = 'cenedis_auth_token_v2';
@@ -283,4 +283,134 @@ export const parseDriveBackupFile = async (
     reader.onerror = () => reject(new Error('No se pudo leer el archivo'));
     reader.readAsText(file);
   });
+};
+
+export interface GeneratedActaFields {
+  horaInicio: string;
+  horaFin: string;
+  lugar: string;
+  facilitador: string;
+  secretario: string;
+  ausentes: string[];
+  ausentesNotas: string;
+  invitados: string;
+  apertura: {
+    checkIn: string;
+    informesAvisosBreves: string;
+    compromisosAnteriores: string;
+  };
+  temas: Array<{
+    tema: string;
+    traidoPor: string;
+    tipo: TipoTema;
+    desarrollo: string;
+    resolucion: string;
+  }>;
+  tareas: Array<{
+    accion: string;
+    responsable: string;
+    fechaLimite: string;
+    estado: EstadoTarea;
+    temaRelacionadoTitulo: string;
+  }>;
+  cierre: {
+    proximaReunionFecha: string;
+    proximaReunionHora: string;
+    proximaReunionLugar: string;
+    checkOut: string;
+  };
+}
+
+export const processAudioToActa = async (params: {
+  audioBlob: Blob;
+  fileName: string;
+  durationSeconds: number;
+  actaId: string;
+  actaNumero: string;
+  fecha: string;
+  lugar: string;
+}): Promise<{ audioRecord: AudioRecord; generatedFields: GeneratedActaFields }> => {
+  const formData = new FormData();
+  formData.append('audio', params.audioBlob, params.fileName);
+  formData.append('durationSeconds', String(Math.round(params.durationSeconds)));
+  formData.append('actaId', params.actaId);
+  formData.append('actaNumero', params.actaNumero);
+  formData.append('fecha', params.fecha);
+  formData.append('lugar', params.lugar);
+
+  const res = await fetch('/api/audio/process', {
+    method: 'POST',
+    body: formData,
+  });
+
+  const data = await res.json();
+  if (!res.ok || !data.success) {
+    throw new Error(data.error || 'No se pudo procesar el audio de la reunión.');
+  }
+
+  return {
+    audioRecord: data.audioRecord,
+    generatedFields: data.generatedFields,
+  };
+};
+
+export const fetchAudiosList = async (): Promise<AudioRecord[]> => {
+  try {
+    const res = await fetch('/api/audios', { cache: 'no-cache' });
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.audios)) {
+        return data.audios;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not fetch audios list:', err);
+  }
+  return [];
+};
+
+export const getAudioStreamUrl = (audioId: string): string => `/api/audios/${audioId}/stream`;
+
+export const retainAudio30Days = async (
+  audioId: string,
+  actaId: string,
+  actaNumero: string
+): Promise<AudioRecord | null> => {
+  const res = await fetch(`/api/audios/${audioId}/retain`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ actaId, actaNumero }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'No se pudo confirmar la retención del audio.');
+  }
+
+  const data = await res.json();
+  return data.audioRecord || null;
+};
+
+export const deleteAudioById = async (audioId: string): Promise<AudioRecord[]> => {
+  const res = await fetch(`/api/audios/${audioId}`, {
+    method: 'DELETE',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'No se pudo eliminar el audio.');
+  }
+  return Array.isArray(data.audios) ? data.audios : [];
+};
+
+export const bulkDeleteAudios = async (ids: string[]): Promise<AudioRecord[]> => {
+  const res = await fetch('/api/audios/bulk-delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'No se pudieron eliminar los audios seleccionados.');
+  }
+  return Array.isArray(data.audios) ? data.audios : [];
 };

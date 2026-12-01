@@ -1,8 +1,24 @@
+import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import multer from 'multer';
+import {
+  AUDIO_DIR,
+  RETENTION_DAYS,
+  ensureAudioDirs,
+  purgeExpiredAudios,
+  listActiveAudios,
+  getAudioRecord,
+  saveNewAudioRecord,
+  updateAudioRetention,
+  deleteAudioRecord,
+  deleteMultipleAudioRecords,
+  transcribeAndStructureAudio,
+  ServerAudioRecord,
+} from './server/audioService';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -266,6 +282,53 @@ const saveDatabase = (data: any, backupReason?: string) => {
 // Middleware
 app.use(express.json({ limit: '20mb' }));
 
+// Ensure audio storage directory exists and configure multer
+ensureAudioDirs();
+
+const audioStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    ensureAudioDirs();
+    cb(null, AUDIO_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase() || '.webm';
+    const safeExt = /^[a-z0-9.]+$/i.test(ext) ? ext : '.webm';
+    cb(null, `audio-${Date.now()}-${Math.round(Math.random() * 1e6)}${safeExt}`);
+  },
+});
+
+const audioUpload = multer({
+  storage: audioStorage,
+  limits: { fileSize: 100 * 1024 * 1024 }, // 100 MB max
+});
+
+const unlinkAudioIdsFromActas = (removedIds: string[]) => {
+  if (!removedIds || removedIds.length === 0) return;
+  const db = getDatabase();
+  let changed = false;
+
+  if (Array.isArray(db.actas)) {
+    db.actas = db.actas.map((a: any) => {
+      if (a.sourceAudioId && removedIds.includes(a.sourceAudioId)) {
+        changed = true;
+        const { sourceAudioId: _removed, ...rest } = a;
+        return rest;
+      }
+      return a;
+    });
+  }
+
+  if (db.currentDraft?.sourceAudioId && removedIds.includes(db.currentDraft.sourceAudioId)) {
+    changed = true;
+    const { sourceAudioId: _removed, ...rest } = db.currentDraft;
+    db.currentDraft = rest;
+  }
+
+  if (changed) {
+    saveDatabase(db);
+  }
+};
+
 // Auth verification endpoint
 const FACULTY_PASSWORD = 'LunaSol2026';
 
@@ -470,8 +533,164 @@ app.post('/api/sync/import', (req, res) => {
   });
 });
 
+// Audio Recording, Transcription & 30-day Retention Endpoints
+app.post('/api/audio/process', audioUpload.single('audio'), async (req, res) => {
+  const file = req.file;
+  if (!file) {
+    return res.status(400).json({ error: 'No se recibió ningún archivo de audio.' });
+  }
+
+  try {
+    const db = getDatabase();
+    const roster = Array.isArray(db.roster) && db.roster.length > 0 ? db.roster : DEFAULT_ROSTER;
+    const todayDate = (req.body?.fecha as string) || new Date().toISOString().split('T')[0];
+    const defaultLugar =
+      (req.body?.lugar as string) || 'Campus CENEDIS LunaSol - Sala de la Facultad de Maestros';
+    const durationSeconds = Number(req.body?.durationSeconds) || 0;
+    const actaId = (req.body?.actaId as string) || `acta-${Date.now()}`;
+    const actaNumero = (req.body?.actaNumero as string) || '';
+
+    const generatedFields = await transcribeAndStructureAudio({
+      filePath: file.path,
+      mimeType: file.mimetype || 'audio/webm',
+      originalName: file.originalname || file.filename,
+      roster,
+      todayDate,
+      defaultLugar,
+    });
+
+    const createdAt = new Date();
+    const expiresAt = new Date(createdAt.getTime() + RETENTION_DAYS * 24 * 60 * 60 * 1000);
+
+    const audioRecord: ServerAudioRecord = {
+      id: `aud-${Date.now()}-${Math.round(Math.random() * 1e4)}`,
+      actaId,
+      actaNumero,
+      fileName: file.filename,
+      originalName: file.originalname || file.filename,
+      mimeType: (file.mimetype || 'audio/webm').split(';')[0],
+      durationSeconds,
+      sizeBytes: file.size,
+      createdAt: createdAt.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      status: 'pending_review',
+    };
+
+    saveNewAudioRecord(audioRecord);
+
+    res.json({
+      success: true,
+      audioRecord,
+      generatedFields,
+    });
+  } catch (err: any) {
+    console.error('Error processing meeting audio:', err);
+    // Clean up failed file so orphaned audio does not linger
+    if (file && fs.existsSync(file.path)) {
+      try {
+        fs.unlinkSync(file.path);
+      } catch (cleanupErr) {
+        console.warn('Error removing failed audio file:', cleanupErr);
+      }
+    }
+    res.status(500).json({
+      error: err.message || 'No se pudo transcribir o adaptar el audio al formato del acta.',
+    });
+  }
+});
+
+app.get('/api/audios', (_req, res) => {
+  const { audios, purgedIds } = listActiveAudios();
+  unlinkAudioIdsFromActas(purgedIds);
+  res.json({ audios });
+});
+
+app.get('/api/audios/:id/stream', (req, res) => {
+  const record = getAudioRecord(req.params.id);
+  if (!record) {
+    return res.status(404).json({ error: 'Audio no encontrado o expirado.' });
+  }
+
+  const filePath = path.join(AUDIO_DIR, record.fileName);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'El archivo de audio no existe en el servidor.' });
+  }
+
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const range = req.headers.range;
+  const contentType = record.mimeType === 'video/webm' ? 'audio/webm' : record.mimeType || 'audio/webm';
+
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    const chunkSize = end - start + 1;
+
+    const stream = fs.createReadStream(filePath, { start, end });
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': chunkSize,
+      'Content-Type': contentType,
+    });
+    stream.pipe(res);
+  } else {
+    res.writeHead(200, {
+      'Content-Length': fileSize,
+      'Content-Type': contentType,
+      'Accept-Ranges': 'bytes',
+    });
+    fs.createReadStream(filePath).pipe(res);
+  }
+});
+
+app.patch('/api/audios/:id/retain', (req, res) => {
+  const { actaId, actaNumero } = req.body || {};
+  const updated = updateAudioRetention(req.params.id, {
+    status: 'retained_30d',
+    ...(actaId ? { actaId } : {}),
+    ...(actaNumero ? { actaNumero } : {}),
+  });
+
+  if (!updated) {
+    return res.status(404).json({ error: 'Audio no encontrado.' });
+  }
+
+  res.json({ success: true, audioRecord: updated });
+});
+
+app.delete('/api/audios/:id', (req, res) => {
+  const { id } = req.params;
+  const deleted = deleteAudioRecord(id);
+  unlinkAudioIdsFromActas([id]);
+
+  if (!deleted) {
+    return res.status(404).json({ error: 'Audio no encontrado.' });
+  }
+
+  const { audios } = listActiveAudios();
+  res.json({ success: true, audios });
+});
+
+app.post('/api/audios/bulk-delete', (req, res) => {
+  const { ids } = req.body || {};
+  if (!Array.isArray(ids)) {
+    return res.status(400).json({ error: 'Lista de audios inválida.' });
+  }
+
+  const deletedIds = deleteMultipleAudioRecords(ids);
+  unlinkAudioIdsFromActas(deletedIds);
+
+  const { audios } = listActiveAudios();
+  res.json({ success: true, deletedIds, audios });
+});
+
 // Vite mounting
 async function startServer() {
+  const { removedIds } = purgeExpiredAudios();
+  unlinkAudioIdsFromActas(removedIds);
+
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static(path.resolve(__dirname, 'dist')));
     app.get('*', (req, res) => {
